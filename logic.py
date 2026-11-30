@@ -124,7 +124,14 @@ def _get_html(url, referer=None):
     _is_public_https(url)
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "text/html,*/*"}
     if referer:
-        headers["Referer"] = referer
+        # The A provider now requires iframe navigation Fetch Metadata headers.
+        headers.update({
+            "Referer": referer,
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-User": "?1",
+        })
     proxies = requests_proxy_options(_list_proxy_url())
     for attempt in range(2):
         try:
@@ -466,7 +473,11 @@ def refresh(force=False):
                 return fresh
             except Exception as exc:
                 detail = safe_network_error(exc) if isinstance(exc, requests.RequestException) else str(exc)
-                logger.warning("[SportsGuide A] refresh failed: %s", detail)
+                logger.warning("[SportsGuide A] refresh failed; clearing A list: %s", detail)
+                cached["channels"] = []
+                cached["live_count"] = 0
+                cached["upcoming_count"] = 0
+                cached["rows_total"] = 0
                 cached["last_error"] = detail[:220]
                 cached["last_error_at"] = datetime.now(timezone.utc).isoformat()
                 save_cache(cached)
@@ -483,14 +494,15 @@ def refresh_all_synced(force=True):
     errors = {}
     sources = {}
     fallback_sources = set()
+    drop_failed_sources = set()
     requested_sources = set(_enabled_sources())
 
     a = refresh(force=force)
     sources["A"] = {"live": int(a.get("live_count") or 0)}
     if a.get("last_error"):
         errors["A"] = str(a.get("last_error"))[:240]
-        fallback_sources.add("A")
-        sources["A"]["fallback"] = True
+        drop_failed_sources.add("A")
+        sources["A"]["failed"] = True
 
     try:
         b = refresh_b_list(force=force)
@@ -519,6 +531,10 @@ def refresh_all_synced(force=True):
 
     usable_sources = set()
     for source in sorted(requested_sources):
+        if source in drop_failed_sources:
+            sources[source]["omitted"] = True
+            sources[source]["error"] = errors.get(source, "source refresh failed")
+            continue
         try:
             build_merged(
                 _selected_source(),
@@ -534,7 +550,14 @@ def refresh_all_synced(force=True):
 
     omitted_sources = requested_sources - usable_sources
     expired_omitted = expired_fallback_sources(omitted_sources, fallback_sources, sources)
-    preserve_omitted = omitted_sources - expired_omitted
+    immediate_drop_omitted = omitted_sources & drop_failed_sources
+    preserve_omitted = omitted_sources - expired_omitted - immediate_drop_omitted
+
+    if immediate_drop_omitted:
+        logger.warning(
+            "[SportsGuide] failed source(s) dropped immediately from merged/Alive: %s",
+            sorted(immediate_drop_omitted),
+        )
 
     if expired_omitted:
         logger.warning(
@@ -542,7 +565,7 @@ def refresh_all_synced(force=True):
             sorted(expired_omitted), sorted(usable_sources),
         )
 
-    if preserve_omitted:
+    if preserve_omitted and not immediate_drop_omitted:
         old = read_merged()
         if isinstance(old, dict) and isinstance(old.get("items"), list):
             message = "일부 소스 갱신 실패로 마지막 정상 통합 목록과 Alive를 유지합니다."
@@ -560,6 +583,38 @@ def refresh_all_synced(force=True):
                 "merged_live_count": old.get("live_count", 0),
                 "alive": {"ret": "preserved", "message": "기존 Alive 목록을 유지합니다."},
             }
+
+    if not usable_sources and immediate_drop_omitted:
+        merged = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "fetched_ts": time.time(),
+            "preferred_source": _selected_source(),
+            "source_status": {},
+            "raw_live_count": 0,
+            "duplicate_count": 0,
+            "live_count": 0,
+            "items": [],
+            "degraded": True,
+            "fallback_sources": [],
+            "omitted_sources": sorted(requested_sources),
+            "source_errors": errors,
+        }
+        save_merged(merged)
+        alive = run_alive_sync(merged=merged) if _alive_enabled() else {
+            "ret": "skipped", "message": "Alive integration is off"
+        }
+        logger.warning(
+            "[SportsGuide] no usable sources after immediate drop; cleared merged/Alive omitted=%s",
+            sorted(requested_sources),
+        )
+        return {
+            "ret": "success", "degraded": True, "preserved": False,
+            "message": "갱신 실패 소스를 제거했으며 사용 가능한 중계가 없어 통합 목록을 비웠습니다.",
+            "sources": sources, "errors": errors,
+            "fallback_sources": [], "omitted_sources": sorted(requested_sources),
+            "raw_live_count": 0, "duplicate_count": 0, "merged_live_count": 0,
+            "alive": alive,
+        }
 
     if not usable_sources:
         old = read_merged()
@@ -845,7 +900,9 @@ class Logic(PluginModuleBase):
             if not data:
                 data = refresh()
             if force:
-                _sync_current_if_ready()
+                # Reconcile the unified M3U/Alive immediately. A failures are
+                # dropped instead of preserving dead A channels.
+                refresh_all_synced(force=False)
             channels = []
             for row in data.get("channels", []):
                 item = dict(row)
