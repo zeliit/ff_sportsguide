@@ -3,6 +3,15 @@
 <div class="container-fluid">
   <h4>스포츠 중계 설정</h4>
   <div class="alert alert-secondary py-2">사이트 주소가 바뀌면 아래에서 수정하세요. 지정한 주기마다 A/B/C 경기 목록을 모두 갱신하고 통합합니다. 별도의 MediaMTX는 필요하지 않습니다.</div>
+  <h5>수집 상태 (이 서버)</h5>
+  <p class="text-muted">6시간 경고 / 12시간 오류 점검 / 24시간 관리자 확인. 기존 수집 결과만 기록하며 주소는 변경하지 않습니다. 시간은 UTC입니다.</p>
+  {% set labels = {'healthy':'정상','failing':'실패','warning':'경고','diagnostic':'오류 점검','attention':'관리자 확인 필요','unknown':'미확인','disabled':'미설정','stale':'수집 미실행'} %}
+  <div class="table-responsive"><table class="table table-sm">
+    <thead><tr><th>대상</th><th>상태</th><th>마지막 성공</th><th>실패 시간</th><th>오류</th></tr></thead>
+    <tbody>{% for source, row in arg.collection_health.items() %}
+    <tr><td>{{ source }}</td><td>{{ labels.get(row.status, row.status) }}</td><td>{{ row.last_success or '-' }}</td><td>{{ row.failure_hours }}h</td><td>{{ row.error or '-' }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
   <form id="sports-guide-settings">
     <div class="form-group row">
       <label for="sg-base-url" class="col-sm-3 col-form-label">메인 URL</label>

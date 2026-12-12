@@ -21,6 +21,7 @@ from .alive_sync import DEFAULT_PATH as DEFAULT_ALIVE_PATH, state as alive_state
 from .hls_proxy import relay as hls_relay, parse_asset, validate_proxy_url
 from .storage_paths import RUNTIME_DIR, LOCK_DIR
 from .portable_lock import locked_file
+from .collection_health import record as record_health, snapshot as health_snapshot
 from .proxy_config import requests_proxy_options, safe_network_error, configured_list_proxy_url
 from .provider_config import provider_value, provider_page_url, provider_configured, require_provider_value, set_base_url, migrate_provider_config
 from .b_preview import read_b_preview
@@ -446,13 +447,39 @@ def _sync_current_if_ready(fallback_sources=None):
         logger.info("[SportsGuide] merged sync deferred: %s", exc)
         return {"ret": "skipped", "message": str(exc)[:180]}
 
+def _record_health(source, success, error=''):
+    try:
+        level = record_health(source, success, error)
+        if level in ('warning', 'diagnostic', 'attention'):
+            logger.warning('[Collection health %s] %s', source, level)
+        elif level == 'healthy':
+            logger.info('[Collection health %s] healthy', source)
+    except Exception:
+        logger.exception('[Collection health] local status write failed')
+
+
+def _tracked_refresh(source, function, force=False):
+    try:
+        result = function(force=force)
+    except BlockingIOError:
+        raise
+    except Exception as exc:
+        _record_health(source, False, str(exc))
+        raise
+    if result.get('updated'):
+        _record_health(source, True)
+    elif result.get('fallback') and not result.get('preparing'):
+        _record_health(source, False, result.get('error') or result.get('message'))
+    return result
+
+
 def refresh_b_synced(force=False):
-    result = refresh_b_list(force=force)
+    result = _tracked_refresh("B", refresh_b_list, force=force)
     fallback = {"B"} if result.get("fallback") else set()
     return {**result, "alive": _sync_current_if_ready(fallback_sources=fallback)}
 
 def refresh_c_synced(force=False):
-    result = refresh_c_list(force=force)
+    result = _tracked_refresh("C", refresh_c_list, force=force)
     fallback = {"C"} if result.get("fallback") else set()
     return {**result, "alive": _sync_current_if_ready(fallback_sources=fallback)}
 
@@ -468,6 +495,7 @@ def refresh(force=False):
             try:
                 fresh = collect()
                 save_cache(fresh)
+                _record_health("A", True)
                 logger.info("[SportsGuide A] updated live=%s upcoming=%s",
                             fresh["live_count"], fresh["upcoming_count"])
                 return fresh
@@ -481,6 +509,7 @@ def refresh(force=False):
                 cached["last_error"] = detail[:220]
                 cached["last_error_at"] = datetime.now(timezone.utc).isoformat()
                 save_cache(cached)
+                _record_health("A", False, detail)
                 return cached
     except BlockingIOError:
         return read_cache()
@@ -505,7 +534,7 @@ def refresh_all_synced(force=True):
         sources["A"]["failed"] = True
 
     try:
-        b = refresh_b_list(force=force)
+        b = _tracked_refresh("B", refresh_b_list, force=force)
         sources["B"] = {"live": int(b.get("live") or 0), "fallback": bool(b.get("fallback"))}
         if b.get("fallback"):
             fallback_sources.add("B")
@@ -517,7 +546,7 @@ def refresh_all_synced(force=True):
 
     if "C" in requested_sources:
         try:
-            c = refresh_c_list(force=force)
+            c = _tracked_refresh("C", refresh_c_list, force=force)
             sources["C"] = {"live": int(c.get("live") or 0), "fallback": bool(c.get("fallback"))}
             if c.get("fallback"):
                 fallback_sources.add("C")
@@ -831,6 +860,7 @@ class Logic(PluginModuleBase):
     def process_menu(self, sub, req):
         arg = {
             "base_url": provider_value("base_url", ""),
+            "collection_health": health_snapshot(_enabled_sources() if provider_configured() else ()),
             "refresh_minutes": _setting("refresh_minutes", "5"),
             "alive_enable": _alive_enabled(),
             "alive_yaml_path": _setting("alive_yaml_path", DEFAULT_ALIVE_PATH),
@@ -878,6 +908,8 @@ class Logic(PluginModuleBase):
         return render_template("ff_sportsguide_list.html", arg=arg)
 
     def process_ajax(self, sub, req):
+        if sub == "collection_health":
+            return jsonify({"ret": "success", "sources": health_snapshot(_enabled_sources() if provider_configured() else ())})
         if sub in ("c_refresh", "b_refresh", "channel_list", "alive_sync") and not provider_configured():
             return jsonify({"ret": "error", "message": "메인 URL을 먼저 설정해 주세요."}), 400
         if sub == "c_refresh":
