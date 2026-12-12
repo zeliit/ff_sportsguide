@@ -21,6 +21,19 @@
       </div>
     </div>
     <div class="form-group row">
+      <label class="col-sm-3 col-form-label" for="sg-auto-url-update">주소 자동 확인 및 변경</label>
+      <div class="col-sm-9">
+        <div class="custom-control custom-checkbox mt-2">
+          <input class="custom-control-input" type="checkbox" id="sg-auto-url-update" name="auto_url_update" value="true" {% if arg.auto_url_update %}checked{% endif %}>
+          <label class="custom-control-label" for="sg-auto-url-update">공식 텔레그램 주소 안내 확인 후 메인 URL 자동 교체</label>
+        </div>
+        <small class="form-text text-muted">설정된 A/B(/C) 목록이 모두 12시간 연속 수집 실패하면 1시간 간격으로 주소 변경을 확인합니다. 새 주소의 경기 목록 3곳을 확인한 후에만 교체합니다. 현재 서버 설정에만 적용됩니다.</small>
+        <button type="button" id="sg-check-url" class="btn btn-sm btn-outline-secondary mt-2">지금 주소 확인</button>
+        <span id="sg-check-result" class="ml-2" role="status"></span>
+        <div class="small text-muted mt-1">최근 확인: {{ arg.url_update_status.result or '아직 없음' }} / {{ arg.url_update_status.message or '-' }}</div>
+      </div>
+    </div>
+    <div class="form-group row">
       <label class="col-sm-3 col-form-label" for="sg-list-proxy">목록 조회 Proxy</label>
       <div class="col-sm-9">
         <div class="custom-control custom-checkbox mt-2">
@@ -69,6 +82,15 @@
   </form>
 </div>
 <script>
+$('#sg-check-url').on('click',function(){
+  var $status=$('#sg-check-result').text('확인 중...');
+  $.post('/ff_sportsguide/ajax/url_check',{},null,'json')
+    .done(function(res){
+      $status.text(res.message || res.result || '확인 완료');
+      if(res.result==='updated'){ window.location.reload(); }
+    })
+    .fail(function(xhr){ $status.text((xhr.responseJSON||{}).message||'주소 확인 실패'); });
+});
 $('#sports-guide-settings').on('submit', function(e){
   e.preventDefault();
   var $result=$('#sg-result').text('저장 중...');

@@ -22,6 +22,7 @@ from .hls_proxy import relay as hls_relay, parse_asset, validate_proxy_url
 from .storage_paths import RUNTIME_DIR, LOCK_DIR
 from .portable_lock import locked_file
 from .collection_health import record as record_health, snapshot as health_snapshot
+from .url_autoupdate import run as run_url_update, status as url_update_status
 from .proxy_config import requests_proxy_options, safe_network_error, configured_list_proxy_url
 from .provider_config import provider_value, provider_page_url, provider_configured, require_provider_value, set_base_url, migrate_provider_config
 from .b_preview import read_b_preview
@@ -473,6 +474,44 @@ def _tracked_refresh(source, function, force=False):
     return result
 
 
+def _auto_url_enabled():
+    return _setting("auto_url_update", "True").lower() in ("true", "1", "yes", "on")
+
+
+def _auto_url_check(force=False):
+    if not _auto_url_enabled() and not force:
+        return {"result": "disabled"}
+    from .collection_health import _read as read_health_rows
+
+    def apply_url(old, new):
+        with _sync_guard:
+            current = provider_value("base_url", "").strip()
+            parsed = urlsplit(current)
+            if not parsed.hostname or "https://" + parsed.hostname.lower() + "/" != old:
+                raise RuntimeError("주소가 다른 작업에 의해 변경되어 자동 교체를 중단했습니다.")
+            set_base_url(new)
+
+    result = run_url_update(
+        provider_value("base_url", ""),
+        read_health_rows(),
+        _enabled_sources() if provider_configured() else (),
+        apply_url,
+        force=force,
+    )
+    if result.get("result") == "updated":
+        logger.warning(
+            "[SportsGuide URL] changed %s -> %s using official announcement",
+            result.get("previous_url"), result.get("current_url"),
+        )
+        threading.Thread(
+            target=_refresh_after_settings_save, daemon=True,
+            name="ff-sportsguide-auto-url-refresh",
+        ).start()
+    elif result.get("result") == "error":
+        logger.warning("[SportsGuide URL] automated check failed: %s", result.get("message"))
+    return result
+
+
 def refresh_b_synced(force=False):
     result = _tracked_refresh("B", refresh_b_list, force=force)
     fallback = {"B"} if result.get("fallback") else set()
@@ -735,7 +774,12 @@ def periodic_once():
         return {"ret": "pending", "message": "메인 URL 설정 대기 중"}
     now = time.time()
     if _last_all_attempt_ts <= 0 or now - _last_all_attempt_ts >= _interval_seconds():
-        return refresh_all_synced(force=True)
+        result = refresh_all_synced(force=True)
+        try:
+            _auto_url_check()
+        except Exception:
+            logger.exception("[SportsGuide URL] periodic check failed")
+        return result
     return None
 
 
@@ -822,6 +866,7 @@ def playlist():
 class Logic(PluginModuleBase):
     db_default = {
         "refresh_minutes": "5",
+        "auto_url_update": "True",
         "alive_enable": "False",
         "alive_yaml_path": DEFAULT_ALIVE_PATH,
         "list_proxy": "False",
@@ -855,12 +900,16 @@ class Logic(PluginModuleBase):
         if not ModelSetting.has_key("channel_name_prefix"):
             ModelSetting.set("channel_name_prefix", "Sports")
             logger.info("[SportsGuide] added missing channel_name_prefix setting")
+        if not ModelSetting.has_key("auto_url_update"):
+            ModelSetting.set("auto_url_update", "True")
         start_periodic()
 
     def process_menu(self, sub, req):
         arg = {
             "base_url": provider_value("base_url", ""),
             "collection_health": health_snapshot(_enabled_sources() if provider_configured() else ()),
+            "auto_url_update": _auto_url_enabled(),
+            "url_update_status": url_update_status(),
             "refresh_minutes": _setting("refresh_minutes", "5"),
             "alive_enable": _alive_enabled(),
             "alive_yaml_path": _setting("alive_yaml_path", DEFAULT_ALIVE_PATH),
@@ -908,6 +957,11 @@ class Logic(PluginModuleBase):
         return render_template("ff_sportsguide_list.html", arg=arg)
 
     def process_ajax(self, sub, req):
+        if sub == "url_check":
+            try:
+                return jsonify({"ret": "success", **_auto_url_check(force=True)})
+            except Exception as exc:
+                return jsonify({"ret": "error", "message": str(exc)[:180]}), 503
         if sub == "collection_health":
             return jsonify({"ret": "success", "sources": health_snapshot(_enabled_sources() if provider_configured() else ())})
         if sub in ("c_refresh", "b_refresh", "channel_list", "alive_sync") and not provider_configured():
@@ -1007,6 +1061,7 @@ class Logic(PluginModuleBase):
                 prefix_changed = prefix != _channel_name_prefix()
                 set_base_url(base_url)
                 ModelSetting.set("refresh_minutes", str(minutes))
+                ModelSetting.set("auto_url_update", "True" if str(req.form.get("auto_url_update") or "").lower() in ("true", "1", "yes", "on") else "False")
                 ModelSetting.set("list_proxy", "True" if list_proxy_enabled else "False")
                 ModelSetting.set("playback_proxy", "True" if proxy_enabled else "False")
                 ModelSetting.set("upstream_proxy_url", upstream)
