@@ -21,7 +21,7 @@ from .alive_sync import DEFAULT_PATH as DEFAULT_ALIVE_PATH, state as alive_state
 from .hls_proxy import relay as hls_relay, parse_asset, validate_proxy_url
 from .storage_paths import RUNTIME_DIR, LOCK_DIR
 from .portable_lock import locked_file
-from .collection_health import record as record_health, snapshot as health_snapshot
+from .collection_health import record as record_health, snapshot as health_snapshot, main_url_snapshot
 from .url_autoupdate import run as run_url_update, status as url_update_status
 from .proxy_config import requests_proxy_options, safe_network_error, configured_list_proxy_url
 from .provider_config import provider_value, provider_page_url, provider_configured, require_provider_value, set_base_url, migrate_provider_config
@@ -908,6 +908,7 @@ class Logic(PluginModuleBase):
         arg = {
             "base_url": provider_value("base_url", ""),
             "collection_health": health_snapshot(_enabled_sources() if provider_configured() else ()),
+            "main_url_health": main_url_snapshot(_enabled_sources() if provider_configured() else ()),
             "auto_url_update": _auto_url_enabled(),
             "url_update_status": url_update_status(),
             "refresh_minutes": _setting("refresh_minutes", "5"),
@@ -963,7 +964,9 @@ class Logic(PluginModuleBase):
             except Exception as exc:
                 return jsonify({"ret": "error", "message": str(exc)[:180]}), 503
         if sub == "collection_health":
-            return jsonify({"ret": "success", "sources": health_snapshot(_enabled_sources() if provider_configured() else ())})
+            enabled = _enabled_sources() if provider_configured() else ()
+            return jsonify({"ret": "success", "main_url": main_url_snapshot(enabled),
+                            "sources": health_snapshot(enabled)})
         if sub in ("c_refresh", "b_refresh", "channel_list", "alive_sync") and not provider_configured():
             return jsonify({"ret": "error", "message": "메인 URL을 먼저 설정해 주세요."}), 400
         if sub == "c_refresh":

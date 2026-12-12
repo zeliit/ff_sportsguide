@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from .portable_lock import locked_file
+from .collection_health import main_url_snapshot
 from .storage_paths import RUNTIME_DIR, LOCK_DIR
 
 ANNOUNCEMENT_URL = "https://t.me/s/kktvinfo"
@@ -46,15 +47,9 @@ def status():
 
 
 def requires_check(health, enabled, now=None):
-    """Only replace a shared base URL when all enabled sources fail >=12 hours."""
-    now = time.time() if now is None else now
-    if not enabled:
-        return False
-    return all(
-        (health.get(source) or {}).get("failure_since_ts") is not None
-        and now - (health[source]["failure_since_ts"]) >= FAILURE_TRIGGER_SECONDS
-        for source in enabled
-    )
+    """Use the same A/B/C combined URL-health verdict shown in the settings UI."""
+    result = main_url_snapshot(enabled=enabled, now=now, rows=health)
+    return result['status'] in ('diagnostic', 'attention')
 
 
 def _validate_public_root(value):

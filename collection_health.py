@@ -71,3 +71,66 @@ def snapshot(enabled=('A','B','C'), now=None):
                               failure_since=_stamp(since), failure_hours=round(hours, 1),
                               error=row.get('error', ''))
     return result
+
+
+
+def main_url_snapshot(enabled=('A', 'B', 'C'), now=None, rows=None):
+    """Main URL health is based on simultaneous collection failures."""
+    from datetime import timedelta
+    now = time.time() if now is None else now
+    rows = _read() if rows is None else rows
+    selected = tuple(s for s in ('A', 'B', 'C') if s in enabled)
+    records = [rows.get(s, {}) for s in selected]
+    attempted = [r.get('last_attempt_ts') for r in records if r.get('last_attempt_ts') is not None]
+    successes = [r.get('last_success_ts') for r in records if r.get('last_success_ts') is not None]
+    last_attempt = max(attempted, default=None)
+    last_success = max(successes, default=None)
+    def recent(r):
+        return (r.get('last_attempt_ts') is not None
+                and 0 <= now - r['last_attempt_ts'] < 7200)
+    healthy = [r for r in records if recent(r) and r.get('failure_since_ts') is None]
+    failed = [r for r in records if recent(r) and r.get('failure_since_ts') is not None]
+    all_fail_since = None
+
+    if not selected:
+        level, message = 'unconfigured', '메인 URL이 설정되지 않았습니다.'
+    elif healthy:
+        level = 'healthy'
+        message = ('최근 수집이 성공했습니다. 일부 수집원에 오류가 있더라도 '
+                   '메인 URL 전체 장애로 판단하지 않습니다.')
+    elif len(selected) < 3:
+        level, message = 'incomplete', 'A/B/C 중 수집이 비활성화되어 메인 URL 전체 장애를 판단할 수 없습니다.'
+    elif len(attempted) < 3:
+        level, message = 'unknown', 'A/B/C 수집 결과가 아직 모두 기록되지 않았습니다.'
+    elif len(failed) < 3 and any(not recent(r) for r in records):
+        level, message = 'stale', '최근 2시간 동안 수집되지 않은 대상이 있어 메인 URL 장애 여부를 판단할 수 없습니다.'
+    elif len(failed) == 3:
+        all_fail_since = max(r['failure_since_ts'] for r in records)
+        elapsed = max(0, now - all_fail_since) / 3600
+        level = _severity(elapsed)
+        messages = {
+            'failing': 'A/B/C 모두 수집 실패: 메인 URL 이상 가능성을 감시 중입니다.',
+            'warning': 'A/B/C 모두 6시간 이상 실패: 메인 URL 주소 점검을 권장합니다.',
+            'diagnostic': 'A/B/C 모두 12시간 이상 실패: 메인 URL 변경 가능성이 높아 자동 주소 확인 대상입니다.',
+            'attention': 'A/B/C 모두 24시간 이상 실패: 메인 URL 관리자 확인이 필요합니다.',
+        }
+        message = messages[level]
+    else:
+        level, message = 'unknown', '수집 상태가 불확실합니다. 다음 갱신 결과를 확인합니다.'
+
+    kst = timezone(timedelta(hours=9))
+    def kst_stamp(ts):
+        return datetime.fromtimestamp(ts, kst).strftime('%Y-%m-%d %H:%M:%S KST') if ts is not None else None
+
+    elapsed_hours = max(0, now - all_fail_since) / 3600 if all_fail_since is not None else 0.0
+    return {
+        'status': level,
+        'message': message,
+        'all_failed_since': kst_stamp(all_fail_since),
+        'failure_hours': round(elapsed_hours, 1),
+        'last_success': kst_stamp(last_success),
+        'last_attempt': kst_stamp(last_attempt),
+        'sources_monitored': len(selected),
+        'sources_healthy': len(healthy),
+        'sources_failing': len(failed),
+    }
