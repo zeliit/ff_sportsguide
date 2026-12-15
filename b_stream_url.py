@@ -7,20 +7,18 @@ ROOT_PATH_RE = re.compile(r"^/bigwinsoft/([0-9]{1,8})/playlist\.m3u8$")
 
 
 def is_b_cdn_host(host):
-    """Allow configured B CDN hosts plus configured wildcard suffixes."""
+    """Allow B CDN shard hosts even when the provider rotates the base domain."""
     host = str(host or "").strip().lower().rstrip(".")
     if not host:
         return False
     if host in frozenset(item.lower().rstrip(".") for item in provider_list("b_cdn_hosts")):
         return True
-    # Only recognized CDN shard prefixes qualify for an approved domain wildcard.
-    if not re.fullmatch(r"(?:wcdn|scdn|kcdn)\.[a-z0-9.-]+", host):
-        return False
-    for suffix in provider_list("b_cdn_host_suffixes"):
-        suffix = suffix.strip().lower().lstrip(".").rstrip(".")
-        if suffix and host.endswith("." + suffix):
-            return True
-    return False
+    # The provider rotates the base domain. Keep the shard prefix strict while
+    # allowing a normal DNS hostname behind wcdn/scdn/kcdn.
+    return bool(re.fullmatch(
+        r"(?:wcdn|scdn|kcdn)\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
+        host,
+    ))
 
 
 def validate_root_stream_url(value, seq):
