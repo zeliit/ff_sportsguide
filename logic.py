@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -55,6 +56,10 @@ _worker_guard = threading.Lock()
 _worker_started = False
 _sync_guard = threading.RLock()
 _last_all_attempt_ts = 0.0
+_last_playback_check_ts = 0.0
+PLAYBACK_HEALTH_INTERVAL = 3600
+PLAYBACK_HEALTH_DIR = RUNTIME_DIR / "playback_health"
+PLAYBACK_HEALTH_FILE = PLAYBACK_HEALTH_DIR / "status.json"
 
 
 def _setting(key, default):
@@ -753,6 +758,152 @@ def refresh_all_synced(force=True):
         "alive": alive,
     }
 
+
+def _playback_probe_candidates(source):
+    """Build fresh playable candidates from the just-refreshed source cache."""
+    merged = build_merged(source, enabled_sources=(source,))
+    return [item for item in merged.get("items", []) if item.get("chosen_source") == source]
+
+
+def _ffmpeg_capture(source, item):
+    """Capture one decoded video frame through the same URL path used by Alive."""
+    PLAYBACK_HEALTH_DIR.mkdir(parents=True, exist_ok=True)
+    final_path = PLAYBACK_HEALTH_DIR / (source + ".jpg")
+    tmp_path = PLAYBACK_HEALTH_DIR / (source + ".tmp.jpg")
+    tmp_path.unlink(missing_ok=True)
+    url = _merged_item_url(item)
+    cmd = [
+        "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-rw_timeout", "12000000",
+    ]
+    # A can be a direct upstream URL when playback proxying is disabled.
+    if source == "A" and not _playback_proxy():
+        cmd += ["-headers", "Referer: " + require_provider_value("a_hls_referer") + "\r\n"]
+    cmd += [
+        "-i", url, "-map", "0:v:0", "-frames:v", "1",
+        "-vf", "scale=640:-2", "-q:v", "5", str(tmp_path),
+    ]
+    started = time.monotonic()
+    try:
+        done = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, timeout=15, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        tmp_path.unlink(missing_ok=True)
+        return False, "timeout", round(time.monotonic() - started, 2)
+    elapsed = round(time.monotonic() - started, 2)
+    if done.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 1024:
+        os.replace(tmp_path, final_path)
+        return True, "", elapsed
+    tmp_path.unlink(missing_ok=True)
+    detail = " ".join((done.stderr or "").split())[-180:]
+    return False, detail or ("ffmpeg exit " + str(done.returncode)), elapsed
+
+
+def _save_playback_health(data):
+    PLAYBACK_HEALTH_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = PLAYBACK_HEALTH_FILE.with_name(PLAYBACK_HEALTH_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, PLAYBACK_HEALTH_FILE)
+
+
+def _apply_playback_preference(source, refresh_result):
+    """Persist the healthy preferred source and rebuild/sync Alive from current caches."""
+    if source not in ("A", "B", "C"):
+        return {"ret": "skipped", "message": "정상 재생 소스 없음"}
+    old = _selected_source()
+    if old != source:
+        ModelSetting.set("preferred_source", source)
+        logger.info("[SportsGuide playback] preferred source changed %s -> %s", old, source)
+
+    omitted = set(refresh_result.get("omitted_sources") or ())
+    fallback = set(refresh_result.get("fallback_sources") or ())
+    enabled = set(_enabled_sources()) - omitted
+    if source not in enabled:
+        enabled.add(source)
+    merged = build_merged(
+        source,
+        enabled_sources=enabled,
+        allow_stale_sources=fallback & enabled,
+    )
+    merged["degraded"] = bool(refresh_result.get("degraded"))
+    merged["fallback_sources"] = sorted(fallback & enabled)
+    merged["omitted_sources"] = sorted(set(_enabled_sources()) - enabled)
+    merged["source_errors"] = dict(refresh_result.get("errors") or {})
+    save_merged(merged)
+    alive = run_alive_sync(merged=merged) if _alive_enabled() else {
+        "ret": "skipped", "message": "Alive integration is off"
+    }
+    return {"ret": "success", "preferred_source": source, "alive": alive}
+
+
+def run_playback_health(refresh_result):
+    """Probe A/B/C after a fresh list refresh; one successful channel is enough per source."""
+    global _last_playback_check_ts
+    checked_at = datetime.now(timezone.utc).isoformat()
+    report = {"checked_at": checked_at, "sources": {}, "preferred_source": _selected_source()}
+    refresh_sources = refresh_result.get("sources") or {}
+
+    for source in ("A", "B", "C"):
+        state = refresh_sources.get(source) or {}
+        entry = {"ok": False, "checked": 0, "success_id": "", "elapsed": None, "error": ""}
+        report["sources"][source] = entry
+        if state.get("skipped"):
+            entry["error"] = "source skipped"
+            continue
+        if state.get("failed") or state.get("error") or state.get("fallback"):
+            entry["error"] = "fresh list unavailable"
+            continue
+        try:
+            candidates = _playback_probe_candidates(source)
+        except Exception as exc:
+            entry["error"] = str(exc)[:180]
+            continue
+        if not candidates:
+            entry["error"] = "no live channels"
+            continue
+
+        last_error = ""
+        for item in candidates:
+            entry["checked"] += 1
+            ok, error, elapsed = _ffmpeg_capture(source, item)
+            if ok:
+                entry["ok"] = True
+                entry["success_id"] = str(item.get("selected_id") or "")
+                entry["elapsed"] = elapsed
+                entry["error"] = ""
+                logger.info(
+                    "[SportsGuide playback] source=%s healthy id=%s checked=%s elapsed=%ss",
+                    source, entry["success_id"], entry["checked"], elapsed,
+                )
+                break
+            last_error = error
+        if not entry["ok"]:
+            (PLAYBACK_HEALTH_DIR / (source + ".jpg")).unlink(missing_ok=True)
+            entry["error"] = last_error[:180] or "all live channels failed"
+            logger.warning(
+                "[SportsGuide playback] source=%s failed checked=%s: %s",
+                source, entry["checked"], entry["error"],
+            )
+
+    healthy = [source for source in ("A", "B", "C") if report["sources"][source]["ok"]]
+    if healthy:
+        chosen = healthy[0]
+        report["preferred_source"] = chosen
+        try:
+            report["apply"] = _apply_playback_preference(chosen, refresh_result)
+        except Exception as exc:
+            report["apply"] = {"ret": "error", "message": str(exc)[:180]}
+            logger.exception("[SportsGuide playback] Alive preference apply failed")
+    else:
+        report["apply"] = {"ret": "preserved", "message": "정상 재생 소스가 없어 기존 우선순위를 유지합니다."}
+
+    _last_playback_check_ts = time.time()
+    _save_playback_health(report)
+    return report
+
+
 def refresh_selected_now():
     result = refresh_all_synced(force=True)
     if result.get("ret") != "success":
@@ -775,6 +926,11 @@ def periodic_once():
     now = time.time()
     if _last_all_attempt_ts <= 0 or now - _last_all_attempt_ts >= _interval_seconds():
         result = refresh_all_synced(force=True)
+        if time.time() - _last_playback_check_ts >= PLAYBACK_HEALTH_INTERVAL:
+            try:
+                result["playback_health"] = run_playback_health(result)
+            except Exception:
+                logger.exception("[SportsGuide playback] hourly FFmpeg health check failed")
         try:
             _auto_url_check()
         except Exception:
