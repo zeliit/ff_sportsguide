@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlencode, quote
+from urllib.parse import urljoin, urlsplit, urlencode, quote, parse_qs
 
 import requests
 import yaml
@@ -56,6 +56,8 @@ _worker_guard = threading.Lock()
 _worker_started = False
 _sync_guard = threading.RLock()
 _last_all_attempt_ts = 0.0
+_a_hls_guard = threading.Lock()
+_a_hls_cache = {}
 PLAYBACK_HEALTH_DIR = RUNTIME_DIR / "playback_health"
 PLAYBACK_HEALTH_FILE = PLAYBACK_HEALTH_DIR / "status.json"
 
@@ -951,13 +953,158 @@ def start_periodic():
             threading.Thread(target=periodic, daemon=True, name="ff-sportsguide").start()
 
 
-def hls_url(channel, validate_dns=True):
-    pattern = require_provider_value("a_hls_template")
+def _a_signed_hls(channel):
+    """Resolve A's current signed HLS fallback URL through the provider player flow."""
     if not re.fullmatch(r"live[0-9]{1,6}", channel):
         raise ValueError("채널 ID 형식이 올바르지 않습니다.")
-    url = pattern.replace("{channel}", channel)
-    if not urlsplit(url).path.endswith(".m3u8"):
-        raise ValueError("HLS 주소 형식에 .m3u8이 필요합니다.")
+
+    now = time.time()
+    with _a_hls_guard:
+        cached = _a_hls_cache.get(channel)
+        if cached and cached[1] > now:
+            return cached[0]
+
+    page_url = provider_page_url("a")
+    session = requests.Session()
+    proxies = requests_proxy_options(_list_proxy_url())
+    ua = "Mozilla/5.0"
+
+    page = session.get(
+        page_url,
+        headers={"User-Agent": ua, "Accept": "text/html,*/*"},
+        proxies=proxies, timeout=(7, 15), allow_redirects=False,
+    )
+    try:
+        page.raise_for_status()
+        soup = BeautifulSoup(page.text, "html.parser")
+        iframe_path = require_provider_value("a_iframe_path")
+        frame_url = next(
+            (
+                urljoin(page_url, node.get("src"))
+                for node in soup.select("iframe[src]")
+                if urlsplit(urljoin(page_url, node.get("src"))).path == iframe_path
+            ),
+            "",
+        )
+    finally:
+        page.close()
+    if not frame_url:
+        raise ValueError("A 재생 iframe을 찾지 못했습니다.")
+
+    frame = session.get(
+        frame_url,
+        headers={
+            "User-Agent": ua,
+            "Accept": "text/html,*/*",
+            "Referer": page_url,
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+        },
+        proxies=proxies, timeout=(7, 15), allow_redirects=False,
+    )
+    try:
+        frame.raise_for_status()
+        fsoup = BeautifulSoup(frame.text, "html.parser")
+        config_node = fsoup.select_one("#broadcast-config")
+        if not config_node or not config_node.string:
+            raise ValueError("A 플레이어 설정을 찾지 못했습니다.")
+        config = json.loads(config_node.string)
+    finally:
+        frame.close()
+
+    view_url = str(config.get("viewUrl") or "")
+    embed_token = str(config.get("embedToken") or "")
+    vp = urlsplit(view_url)
+    fp = urlsplit(frame_url)
+    if (
+        vp.scheme != "https" or vp.hostname != fp.hostname or vp.port not in (None, 443)
+        or vp.username or vp.password or vp.fragment or not embed_token
+    ):
+        raise ValueError("A 플레이어 주소가 올바르지 않습니다.")
+
+    view = session.get(
+        view_url,
+        params={"ch": channel, "mode": "single", "slot": "1", "embed_token": embed_token},
+        headers={
+            "User-Agent": ua,
+            "Accept": "text/html,*/*",
+            "Referer": frame_url,
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+        },
+        proxies=proxies, timeout=(7, 15), allow_redirects=False,
+    )
+    try:
+        view.raise_for_status()
+        text = view.text
+        current_url = view.url
+    finally:
+        view.close()
+
+    def fallback(text):
+        match = re.search(r'fallbackUrl\s*:\s*"([^"]+)"', text)
+        if not match:
+            return ""
+        try:
+            return json.loads('"' + match.group(1) + '"')
+        except (ValueError, TypeError):
+            return ""
+
+    signed = fallback(text)
+    if not signed:
+        ticket = re.search(r'encodeURIComponent\("([^"]+)"\)', text)
+        if ticket:
+            origin = "https://" + str(vp.hostname)
+            checked = session.post(
+                current_url,
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,*/*",
+                    "Referer": current_url,
+                    "Origin": origin,
+                    "X-Broadcast-Frame-Check": "1",
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                },
+                data={"frame_ticket": ticket.group(1)},
+                proxies=proxies, timeout=(7, 15), allow_redirects=False,
+            )
+            try:
+                checked.raise_for_status()
+                if checked.headers.get("X-Broadcast-Frame-Response") not in (None, "1"):
+                    raise ValueError("A 프레임 검증 응답이 올바르지 않습니다.")
+                signed = fallback(checked.text)
+            finally:
+                checked.close()
+
+    expected = require_provider_value("a_hls_template").replace("{channel}", channel)
+    ep = urlsplit(expected)
+    sp = urlsplit(signed)
+    query = parse_qs(sp.query, keep_blank_values=True)
+    if (
+        not signed or sp.scheme != "https" or sp.hostname != ep.hostname
+        or sp.port not in (None, 443) or sp.username or sp.password or sp.fragment
+        or sp.path != ep.path
+        or query.get("site") != ["kktv"]
+        or len(query.get("txSecret", [])) != 1
+        or not re.fullmatch(r"[0-9a-fA-F]{32,128}", query["txSecret"][0])
+        or len(query.get("txTime", [])) != 1
+        or not re.fullmatch(r"[0-9a-fA-F]{8,16}", query["txTime"][0])
+    ):
+        raise ValueError("A 서명 HLS 주소 검증에 실패했습니다.")
+
+    expires = int(query["txTime"][0], 16)
+    if expires <= now + 30:
+        raise ValueError("A 서명 HLS 주소가 이미 만료되었습니다.")
+    cache_until = min(expires - 30, now + 300)
+    with _a_hls_guard:
+        _a_hls_cache[channel] = (signed, cache_until)
+    return signed
+
+
+def hls_url(channel, validate_dns=True):
+    url = _a_signed_hls(channel)
     if validate_dns:
         _is_public_https(url)
     return url
