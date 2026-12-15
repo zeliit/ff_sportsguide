@@ -56,8 +56,6 @@ _worker_guard = threading.Lock()
 _worker_started = False
 _sync_guard = threading.RLock()
 _last_all_attempt_ts = 0.0
-_last_playback_check_ts = 0.0
-PLAYBACK_HEALTH_INTERVAL = 3600
 PLAYBACK_HEALTH_DIR = RUNTIME_DIR / "playback_health"
 PLAYBACK_HEALTH_FILE = PLAYBACK_HEALTH_DIR / "status.json"
 
@@ -839,8 +837,7 @@ def _apply_playback_preference(source, refresh_result):
 
 
 def run_playback_health(refresh_result):
-    """Probe A/B/C after a fresh list refresh; one successful channel is enough per source."""
-    global _last_playback_check_ts
+    """Probe A/B/C after every scheduled list refresh; one successful channel is enough per source."""
     checked_at = datetime.now(timezone.utc).isoformat()
     report = {"checked_at": checked_at, "sources": {}, "preferred_source": _selected_source()}
     refresh_sources = refresh_result.get("sources") or {}
@@ -899,7 +896,6 @@ def run_playback_health(refresh_result):
     else:
         report["apply"] = {"ret": "preserved", "message": "정상 재생 소스가 없어 기존 우선순위를 유지합니다."}
 
-    _last_playback_check_ts = time.time()
     _save_playback_health(report)
     return report
 
@@ -926,11 +922,10 @@ def periodic_once():
     now = time.time()
     if _last_all_attempt_ts <= 0 or now - _last_all_attempt_ts >= _interval_seconds():
         result = refresh_all_synced(force=True)
-        if time.time() - _last_playback_check_ts >= PLAYBACK_HEALTH_INTERVAL:
-            try:
-                result["playback_health"] = run_playback_health(result)
-            except Exception:
-                logger.exception("[SportsGuide playback] hourly FFmpeg health check failed")
+        try:
+            result["playback_health"] = run_playback_health(result)
+        except Exception:
+            logger.exception("[SportsGuide playback] post-refresh FFmpeg health check failed")
         try:
             _auto_url_check()
         except Exception:
