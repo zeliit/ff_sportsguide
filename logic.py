@@ -839,12 +839,12 @@ def _apply_playback_preference(source, refresh_result):
 
 
 def run_playback_health(refresh_result):
-    """Probe A/B/C after every scheduled list refresh; one successful channel is enough per source."""
+    """Probe C/A/B after every scheduled list refresh; one successful channel is enough per source."""
     checked_at = datetime.now(timezone.utc).isoformat()
     report = {"checked_at": checked_at, "sources": {}, "preferred_source": _selected_source()}
     refresh_sources = refresh_result.get("sources") or {}
 
-    for source in ("A", "B", "C"):
+    for source in ("C", "A", "B"):
         state = refresh_sources.get(source) or {}
         entry = {"ok": False, "checked": 0, "success_id": "", "elapsed": None, "error": ""}
         report["sources"][source] = entry
@@ -886,7 +886,7 @@ def run_playback_health(refresh_result):
                 source, entry["checked"], entry["error"],
             )
 
-    healthy = [source for source in ("A", "B", "C") if report["sources"][source]["ok"]]
+    healthy = [source for source in ("C", "A", "B") if report["sources"][source]["ok"]]
     if healthy:
         chosen = healthy[0]
         report["preferred_source"] = chosen
