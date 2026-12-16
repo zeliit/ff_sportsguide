@@ -30,17 +30,69 @@ INIT_SCRIPT = r"""
   try { Object.defineProperty(navigator, 'webdriver', {get: () => undefined}); } catch (e) {}
   const originalParse = JSON.parse.bind(JSON);
   window.__sportsGuideCData = null;
+  function candidate(value) {
+    if (!value || typeof value !== "object") return null;
+    const pools = [value, value.data, value.result, value.payload].filter(
+      item => item && typeof item === "object"
+    );
+    for (const pool of pools) {
+      const liveNow = pool.liveNow ?? pool.live_now ?? pool.live ?? pool.onAir ?? pool.on_air;
+      const liveSoon = pool.liveSoon ?? pool.live_soon ?? pool.upcoming ?? pool.soon ?? [];
+      if (Array.isArray(liveNow) && Array.isArray(liveSoon)) {
+        return {raw: value, pool: pool, liveNow: liveNow, liveSoon: liveSoon};
+      }
+    }
+    return null;
+  }
   JSON.parse = function(value, ...rest) {
     const parsed = originalParse(value, ...rest);
     try {
-      if (parsed && parsed.success === true && Array.isArray(parsed.liveNow) && Array.isArray(parsed.liveSoon)) {
-        window.__sportsGuideCData = parsed;
-      }
+      const found = candidate(parsed);
+      if (found) window.__sportsGuideCData = found;
     } catch (e) {}
     return parsed;
   };
 })();
 """
+
+
+def _pick(item, *names):
+    for name in names:
+        value = item.get(name)
+        if value not in (None, ""):
+            return value
+    return ""
+
+
+def _stream_candidate(item):
+    direct = _pick(
+        item,
+        "stream_url", "streamUrl", "hls_url", "hlsUrl",
+        "play_url", "playUrl", "playbackUrl", "url",
+    )
+    if direct:
+        return direct
+    for key in ("stream", "hls", "playback", "player"):
+        nested = item.get(key)
+        if not isinstance(nested, dict):
+            continue
+        value = _pick(
+            nested,
+            "stream_url", "streamUrl", "hls_url", "hlsUrl",
+            "play_url", "playUrl", "url", "src",
+        )
+        if value:
+            return value
+    return ""
+
+
+def _fixture_id(item):
+    value = str(_pick(
+        item,
+        "id", "fixture_id", "fixtureId", "match_id", "matchId",
+        "game_id", "gameId", "seq",
+    ) or "").strip()
+    return value if re.fullmatch(r"[0-9]{1,12}", value) else ""
 
 
 def _valid_referer(value):
@@ -176,34 +228,57 @@ def _collect_c(proxy_url):
                 raise RuntimeError("중계 C 경기 데이터가 브라우저에서 로드되지 않았습니다.")
 
             referer = _valid_referer(frame_url)
+            live_now = sports_data.get("liveNow") if isinstance(sports_data.get("liveNow"), list) else []
+            live_soon = sports_data.get("liveSoon") if isinstance(sports_data.get("liveSoon"), list) else []
             live = []
-            for item in sports_data.get("liveNow", []):
+            rejected = {"not_object": 0, "id": 0, "stream": 0}
+            schema_keys = set()
+
+            for item in live_now:
                 if not isinstance(item, dict):
+                    rejected["not_object"] += 1
                     continue
-                fixture_id = str(item.get("id") or "")
-                if not re.fullmatch(r"[0-9]{1,12}", fixture_id):
+                schema_keys.update(str(key) for key in item.keys())
+                fixture_id = _fixture_id(item)
+                if not fixture_id:
+                    rejected["id"] += 1
                     continue
                 try:
-                    stream_url, stream_id, stream_host = validate_root_stream_url(item.get("stream_url"))
+                    stream_url, stream_id, stream_host = validate_root_stream_url(_stream_candidate(item))
                 except ValueError:
+                    rejected["stream"] += 1
                     continue
                 live.append({
                     "id": fixture_id,
                     "state": "ING",
-                    "league": str(item.get("league") or "")[:100],
-                    "name": str(item.get("title") or "")[:220],
-                    "category": str(item.get("categoryName") or item.get("category") or "")[:60],
-                    "scheduleDate": str(item.get("schedule_date") or "")[:20],
-                    "scheduleTime": str(item.get("schedule_time") or "")[:20],
+                    "league": str(_pick(item, "league", "leagueName", "league_name") or "")[:100],
+                    "name": str(_pick(item, "title", "name", "matchName", "match_name") or "")[:220],
+                    "category": str(_pick(
+                        item, "categoryName", "category_name", "category", "sportName", "sport_name", "sport"
+                    ) or "")[:60],
+                    "scheduleDate": str(_pick(
+                        item, "schedule_date", "scheduleDate", "date", "startDate", "start_date"
+                    ) or "")[:20],
+                    "scheduleTime": str(_pick(
+                        item, "schedule_time", "scheduleTime", "time", "startTime", "start_time"
+                    ) or "")[:20],
                     "streamId": stream_id,
                     "streamHost": stream_host,
                     "streamUrl": stream_url,
                     "referer": referer,
                 })
 
+            # An empty liveNow list is a legitimate no-live state.  But if the
+            # provider says there are live fixtures and every row is rejected,
+            # treat it as a parser/schema change and preserve the previous cache.
+            if live_now and not live:
+                raise RuntimeError(
+                    "중계 C liveNow 데이터는 있으나 재생 가능한 항목을 해석하지 못했습니다. "
+                    + "keys=" + ",".join(sorted(schema_keys)[:30])
+                    + " rejected=" + json.dumps(rejected, ensure_ascii=False)
+                )
+
             live.sort(key=lambda x: (x["league"], x["name"], x["id"]))
-            live_now = sports_data.get("liveNow") if isinstance(sports_data.get("liveNow"), list) else []
-            live_soon = sports_data.get("liveSoon") if isinstance(sports_data.get("liveSoon"), list) else []
             return {
                 "source": "스포츠 중계 C",
                 "sourceUrl": page_url,
@@ -212,6 +287,10 @@ def _collect_c(proxy_url):
                 "method": "FF server Chromium + decrypted liveNow capture",
                 "summary": {"ING": len(live), "PREP": 0},
                 "sourceTotal": len(live_now) + len(live_soon),
+                "sourceLiveTotal": len(live_now),
+                "sourceSoonTotal": len(live_soon),
+                "rejected": rejected,
+                "schemaKeys": sorted(schema_keys)[:60],
                 "items": live,
                 "elapsedSeconds": round(time.monotonic() - start, 1),
             }
